@@ -313,46 +313,69 @@ Describe 'Format-StonkChart' {
         }
     }
 
-    It 'draws a green rising line chart with price and time' {
+    It 'draws a green rising line with shade, grid, and a last-close marker' {
         InModuleScope PSStonks -Parameters @{ Chart = $script:Rising; Zone = $script:Zone } {
             param($Chart, $Zone)
             $theme = Get-StonkTheme -Name 'line'
             $text = Format-StonkChart -Chart $Chart -Width 72 -Height 8 -Theme $theme -TimeZone $Zone
             $text | Should -Match '\[92m'
+            $text | Should -Match '\[90m'
             $text | Should -Not -Match '\[91m'
-            $text | Should -Match '╱'
             $plain = $text -replace "`e\[[0-9;]*m", ''
+            $plain | Should -Match '[┌┐└┘─│]'
+            $plain | Should -Match '░'
+            $plain | Should -Match '·'
+            $plain | Should -Match '●'
             $plain | Should -Match 'AMD'
             $plain | Should -Match '12\.00 USD \(20\.00% \| 2\.00\)'
             $plain | Should -Match 'Prev: 10\.00'
             $plain | Should -Match 'NMS'
             $plain | Should -Match 'Fri 02/01/2026 15:34'
             $plain | Should -Match '3\.04pm'
+            $plot = @($plain -split "`n" | Where-Object { $_ -match '│' })
+            $plot[0] | Should -Match '12\.00'
+            $plot[-1] | Should -Match '10\.00'
             $lines = @($plain -split "`n" | Where-Object { $_ -ne '' })
             @($lines | ForEach-Object { $_.Length } | Select-Object -Unique).Count | Should -Be 1
-            ($plain -split "`n" | Where-Object { $_ -match '│' }).Count | Should -Be 8
+            $plot.Count | Should -Be 8
         }
     }
 
-    It 'draws a red falling chart' {
-        InModuleScope PSStonks -Parameters @{ Chart = $script:Falling; Zone = $script:Zone } {
+    It 'draws a red falling chart and fits the axis to closes rather than wicks' {
+        $wicked = [pscustomobject]@{
+            Ticker = 'AMD'; Exchange = 'NMS'; Currency = 'USD'
+            High = 500.0; Low = 1.0; Close = 10.0; Prev = 20.0; Change = -50.0; ChangeVal = -10.0
+            Bars = $script:Falling.Bars
+        }
+        InModuleScope PSStonks -Parameters @{ Chart = $wicked; Zone = $script:Zone } {
             param($Chart, $Zone)
             $text = Format-StonkChart -Chart $Chart -Width 40 -Height 6 -Theme (Get-StonkTheme -Name 'line') -TimeZone $Zone
             $text | Should -Match '\[91m'
+            $text | Should -Match '\[90m░'
             $text | Should -Not -Match '\[92m'
-            $text | Should -Match '╲'
-            ($text -replace "`e\[[0-9;]*m", '') | Should -Match '-50\.00%'
+            $plain = $text -replace "`e\[[0-9;]*m", ''
+            $plain | Should -Match '-50\.00%'
+            $plain | Should -Not -Match '500\.00'
+            $plot = @($plain -split "`n" | Where-Object { $_ -match '│' })
+            $plot[0] | Should -Match '20\.00'
+            $plot[-1] | Should -Match '10\.00'
         }
     }
 
-    It 'supports dot and icon themes and rejects anything else' {
+    It 'draws ascii and braille themes and rejects anything else' {
         InModuleScope PSStonks -Parameters @{ Chart = $script:Rising; Zone = $script:Zone } {
             param($Chart, $Zone)
-            $dot = Format-StonkChart -Chart $Chart -Width 40 -Height 6 -Theme (Get-StonkTheme -Name 'dot') -TimeZone $Zone
-            $dot | Should -Match '·'
-            $dot | Should -Not -Match '╱'
-            $icon = Format-StonkChart -Chart $Chart -Width 40 -Height 6 -Theme (Get-StonkTheme -Name 'ICON') -TimeZone $Zone
-            $icon | Should -Match '⬆'
+            $ascii = Format-StonkChart -Chart $Chart -Width 40 -Height 6 -Theme (Get-StonkTheme -Name 'ascii') -TimeZone $Zone
+            $asciiPlain = $ascii -replace "`e\[[0-9;]*m", ''
+            $asciiPlain | Should -Match '\*'
+            $asciiPlain | Should -Match '\.'
+            $asciiPlain | Should -Match '[+|]'
+            $asciiPlain | Should -Not -Match '┌'
+            $asciiPlain | Should -Not -Match '░'
+            $ascii | Should -Match '\[90m'
+            $braille = Format-StonkChart -Chart $Chart -Width 40 -Height 6 -Theme (Get-StonkTheme -Name 'BRAILLE') -TimeZone $Zone
+            $braille | Should -Match '[\u2800-\u28FF]'
+            $braille | Should -Not -Match '░'
             { Get-StonkTheme -Name 'candle' } | Should -Throw -ExpectedMessage '*Unknown theme*'
         }
     }
@@ -375,31 +398,27 @@ Describe 'Format-StonkChart' {
         }
     }
 
-    It 'down-samples a long series to the chart width and spreads a short one' {
-        $closes = 1..100 | ForEach-Object { [double]$_ }
-        $bars = for ($i = 0; $i -lt $closes.Count; $i++) {
+    It 'fits a long series into the plot width' {
+        $bars = for ($i = 0; $i -lt 100; $i++) {
             [pscustomobject]@{
                 Timestamp = [datetime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc).AddHours($i)
-                Close     = $closes[$i]
+                Close     = [double]($i + 1)
             }
         }
         $long = [pscustomobject]@{
             Ticker = 'AMD'; Exchange = 'NMS'; Currency = 'USD'
-            High = 100.0; Low = 1.0; Close = 100.0; Prev = 1.0; Change = 1.0; ChangeVal = 1.0
+            High = 1000.0; Low = 0.0; Close = 100.0; Prev = 1.0; Change = 1.0; ChangeVal = 1.0
             Bars = $bars
         }
-        $short = [pscustomobject]@{
-            Ticker = 'AMD'; Exchange = 'NMS'; Currency = 'USD'
-            High = 4.0; Low = 1.0; Close = 4.0; Prev = 1.0; Change = 1.0; ChangeVal = 1.0
-            Bars = @($bars | Select-Object -First 4)
-        }
-        InModuleScope PSStonks -Parameters @{ Long = $long; Short = $short } {
-            param($Long, $Short)
-            $sampled = @(Get-StonkSeries -Chart $Long -Width 30).Points
-            $sampled.Count | Should -BeLessOrEqual 30
-            $sampled.Count | Should -BeLessThan 100
-            $spread = @(Get-StonkSeries -Chart $Short -Width 60).Points
-            $spread[1].X | Should -Be 3
+        InModuleScope PSStonks -Parameters @{ Long = $long; Zone = $script:Zone } {
+            param($Long, $Zone)
+            $text = Format-StonkChart -Chart $Long -Width 30 -Height 6 -Theme (Get-StonkTheme -Name 'line') -TimeZone $Zone
+            $plain = $text -replace "`e\[[0-9;]*m", ''
+            $plain | Should -Match '●'
+            $plain | Should -Not -Match '1000\.00'
+            $plot = @($plain -split "`n" | Where-Object { $_ -match '│' })
+            $plot[0] | Should -Match '100\.00'
+            $plot[-1] | Should -Match '1\.00'
         }
     }
 
@@ -511,7 +530,7 @@ Describe 'config and Get-Stonk' {
     It 'uses the config theme and favourite height' {
         $path = Join-Path $script:ConfigDir 'theme.json'
         @{
-            defaultTheme     = 'dot'
+            defaultTheme     = 'braille'
             favouritesHeight = 4
             standaloneHeight = 6
             favourites       = @{ AMD = 'Advanced Micro Devices' }
@@ -521,8 +540,8 @@ Describe 'config and Get-Stonk' {
             param($Path, $Payload)
             Mock Invoke-RestMethod { $Payload }
             $text = Get-Stonk -ConfigPath $Path -Width 36
-            $text | Should -Match '·'
-            $text | Should -Not -Match '╱'
+            $text | Should -Match '[\u2800-\u28FF]'
+            $text | Should -Not -Match '┌'
             ($text -split "`n" | Where-Object { $_ -match '│' }).Count | Should -Be 4
         }
     }
@@ -554,5 +573,38 @@ Describe 'config and Get-Stonk' {
         }
         (Get-Command -Module PSStonks -CommandType Function).Name | Should -Be 'Get-Stonk'
         { Get-Stonk -Symbol AMD -Theme 'nope' -ConfigPath (Join-Path $script:ConfigDir 'unused.json') } | Should -Throw -ExpectedMessage '*Unknown theme*'
+    }
+
+    It 'selects ascii on a dumb terminal unless the theme was requested' {
+        $path = Join-Path $script:ConfigDir 'dumb.json'
+        $payload = New-YahooResponse -Close @(10, 11, 12, 13, 14, 15, 16, 18) -Previous 10
+        $previous = $env:TERM
+        try {
+            $env:TERM = 'dumb'
+            InModuleScope PSStonks -Parameters @{ Path = $path; Payload = $payload } {
+                param($Path, $Payload)
+                Mock Invoke-RestMethod { $Payload }
+                (Resolve-StonkTheme -Name 'line').Name | Should -Be 'ascii'
+                (Resolve-StonkTheme -Name 'braille' -Explicit).Name | Should -Be 'braille'
+                $forced = Resolve-StonkTheme -Name 'line' -Explicit
+                $forced.Grid | Should -Be '.'
+                $forced.Marker | Should -Be '*'
+                $auto = Get-Stonk -Symbol AMD -ConfigPath $Path -Width 30 -Height 6
+                ($auto -replace "`e\[[0-9;]*m", '') | Should -Not -Match '┌'
+                $line = Get-Stonk -Symbol AMD -Theme line -ConfigPath $Path -Width 30 -Height 6
+                $linePlain = $line -replace "`e\[[0-9;]*m", ''
+                $linePlain | Should -Match '┌'
+                $linePlain | Should -Match '\*'
+                $linePlain | Should -Not -Match '●'
+            }
+        }
+        finally {
+            if ($null -eq $previous) {
+                Remove-Item Env:TERM -ErrorAction SilentlyContinue
+            }
+            else {
+                $env:TERM = $previous
+            }
+        }
     }
 }

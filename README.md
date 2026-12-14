@@ -31,7 +31,8 @@ stonks -w AMD
 stonks -y AMD
 stonks -ytd AMD
 stonks -d 4 AMD
-stonks -t dot AMD
+stonks -t ascii AMD
+stonks -t braille AMD
 stonks -s AMD -n "Advanced Micro Devices"
 stonks
 stonks -r AMD
@@ -46,13 +47,13 @@ stonks -v
 | `-ytd` / `-YearToDate` | From 1 January at `5d`. |
 | `-d` / `-Days` | The local calendar day N days ago, 00:00 through 23:00. |
 | `-e` / `-Extra` | Pre-market and post-market bars. Intraday queries only. |
-| `-t` / `-Theme` | `line` (default), `dot`, or `icon`. |
+| `-t` / `-Theme` | `line` (default), `ascii`, or `braille`. |
 | `-Width` | Plot width in columns. Default 80. |
 | `-C` / `-Columns` | Charts side by side. Default 1. |
 | `-s` / `-Save`, `-n` / `-Name` | Add a favourite. |
 | `-r` / `-Remove` | Remove a favourite. |
 
-With no ticker, `stonks` charts the saved favourites. Up moves are green and down moves are red.
+With no ticker, `stonks` charts the saved favourites. The line stroke is green when the close is up and red when it is down. The shaded area, dotted grid, and last-close marker are bright black. `ascii` is selected when `TERM` is `dumb` or the output encoding is ASCII, unless `-Theme` is set. `braille` is opt-in. On a limited host the line theme uses `.` and `*` in place of the dotted grid and round marker.
 
 Favourites and theme live in a JSON file:
 
@@ -71,10 +72,10 @@ Favourites and theme live in a JSON file:
 }
 ```
 
-`defaultTheme` is `line`, `dot`, or `icon`.
+`defaultTheme` is `line`, `ascii`, or `braille`.
 
 ## License
 
 PSStonks is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3. See `LICENSE`.
 
-PSStonks is a port of [ericm/stonks](https://github.com/ericm/stonks) by ericm, also licensed under the GNU General Public License version 3. Yahoo Finance chart data, the line / dot / icon themes, and the saved favourites list follow that program.
+PSStonks is a port of [ericm/stonks](https://github.com/ericm/stonks) by ericm, also licensed under the GNU General Public License version 3. Yahoo Finance chart data, the terminal chart themes, and the saved favourites list follow that program.
