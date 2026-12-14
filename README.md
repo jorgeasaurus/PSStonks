@@ -73,6 +73,8 @@ Favourites and theme live in a JSON file:
 
 `defaultTheme` is `line`, `dot`, or `icon`.
 
-## Credit
+## License
 
-PSStonks ports the terminal workflow of [ericm/stonks](https://github.com/ericm/stonks): Yahoo Finance chart data, the line / dot / icon themes, and a saved favourites list. This repository is MIT licensed. See `LICENSE`.
+PSStonks is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3. See `LICENSE`.
+
+PSStonks is a port of [ericm/stonks](https://github.com/ericm/stonks) by ericm, also licensed under the GNU General Public License version 3. Yahoo Finance chart data, the line / dot / icon themes, and the saved favourites list follow that program.

@@ -12,8 +12,9 @@
     VariablesToExport = @()
     PrivateData       = @{
         PSData = @{
-            Tags       = @('stocks', 'finance', 'terminal', 'chart')
+            Tags       = @('stocks', 'finance', 'terminal', 'chart', 'GPL-3.0')
             ProjectUri = 'https://github.com/jorgeasaurus/PSStonks'
+            # GPL-3.0, a port of https://github.com/ericm/stonks by ericm.
             LicenseUri = 'https://github.com/jorgeasaurus/PSStonks/blob/main/LICENSE'
         }
     }
