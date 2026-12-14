@@ -33,7 +33,10 @@ function Get-Stonk {
         Include pre-market and post-market bars. Applies only to the live intraday query.
 
     .PARAMETER Theme
-        line, dot, or icon. Defaults to defaultTheme in the config file.
+        line (default), ascii, or braille. Defaults to defaultTheme in the config file.
+        line is a continuous box-drawing stroke with a shaded area, a dotted grid, and a last-close marker.
+        ascii uses - | + , a dot grid, and a star marker. It is selected automatically when TERM is dumb
+        or the output encoding is ASCII, unless Theme is passed explicitly. braille is opt-in.
 
     .PARAMETER Width
         Width of the plot in columns. Default 80.
@@ -70,7 +73,7 @@ function Get-Stonk {
         stonks -s AMD -n "Advanced Micro Devices"
 
     .EXAMPLE
-        stonks -t dot -i 5m AMD
+        stonks -t braille -i 5m AMD
 
     .NOTES
         Based on https://github.com/ericm/stonks by ericm. Chart data comes from
@@ -161,12 +164,12 @@ function Get-Stonk {
 
     $query = Resolve-StonkQuery -Interval $Interval -Week:$Week -Year:$Year -YearToDate:$YearToDate -Days $Days -Extra:$Extra
     $config = Read-StonkConfig -ConfigPath $ConfigPath
-    $themeName = $config.defaultTheme
-    if (-not [string]::IsNullOrWhiteSpace($Theme)) {
-        $themeName = $Theme
+    $explicitTheme = $PSBoundParameters.ContainsKey('Theme')
+    $requestedTheme = [string]$config.defaultTheme
+    if ($explicitTheme) {
+        $requestedTheme = $Theme
     }
-    # $Theme is a [string] parameter. A case-insensitive assignment would stringify the theme object.
-    $chartTheme = Get-StonkTheme -Name $themeName
+    $chartTheme = Resolve-StonkTheme -Name $requestedTheme -Explicit:$explicitTheme
 
     $charts = [System.Collections.Generic.List[string]]::new()
     if ($symbols.Count -eq 0) {

@@ -1,14 +1,44 @@
 Set-StrictMode -Version Latest
 
-$script:StonkThemes = @{
-    line = [pscustomobject]@{ Up = '╱'; Flat = '─'; Down = '╲' }
-    dot  = [pscustomobject]@{ Up = '·'; Flat = '·'; Down = '·' }
-    icon = [pscustomobject]@{ Up = '⬆'; Flat = '❚'; Down = '⬇' }
+$script:StonkBoxGlyph = @{
+    10 = '─'; 5 = '│'; 6 = '┌'; 12 = '┐'; 3 = '└'; 9 = '┘'
+    7 = '├'; 13 = '┤'; 11 = '┴'; 14 = '┬'; 15 = '┼'
+    1 = '│'; 4 = '│'; 2 = '─'; 8 = '─'
+}
+$script:StonkAsciiGlyph = @{
+    10 = '-'; 5 = '|'; 6 = '+'; 12 = '+'; 3 = '+'; 9 = '+'
+    7 = '+'; 13 = '+'; 11 = '+'; 14 = '+'; 15 = '+'
+    1 = '|'; 4 = '|'; 2 = '-'; 8 = '-'
 }
 
 function Format-StonkNumber {
     param([double]$Value)
     $Value.ToString('F2', [cultureinfo]::InvariantCulture)
+}
+
+function Test-StonkUnicodeOutput {
+    # Only two obvious cases. A real terminal with UTF-8 keeps the line theme.
+    if ($env:TERM -eq 'dumb') {
+        return $false
+    }
+    $encoding = $null
+    try {
+        $encoding = [Console]::OutputEncoding
+    }
+    catch {
+        return $true
+    }
+    if ($null -eq $encoding) {
+        return $true
+    }
+    if ($encoding.CodePage -eq 20127) {
+        return $false
+    }
+    $webName = [string]$encoding.WebName
+    if ($webName -eq 'us-ascii' -or $webName -eq 'ascii') {
+        return $false
+    }
+    return $true
 }
 
 function Get-StonkTheme {
@@ -19,11 +49,49 @@ function Get-StonkTheme {
     if (-not [string]::IsNullOrWhiteSpace($Name)) {
         $key = $Name.ToLowerInvariant()
     }
-    if (-not $script:StonkThemes.ContainsKey($key)) {
-        throw 'Unknown theme, must be "line", "dot" or "icon"'
+    $theme = switch ($key) {
+        'line' {
+            [pscustomobject]@{ Name = 'line'; Style = 'box'; Grid = '·'; Marker = '●'; Fill = '░' }
+        }
+        'ascii' {
+            [pscustomobject]@{ Name = 'ascii'; Style = 'ascii'; Grid = '.'; Marker = '*'; Fill = '' }
+        }
+        'braille' {
+            [pscustomobject]@{ Name = 'braille'; Style = 'braille'; Grid = ''; Marker = ''; Fill = '' }
+        }
+        default {
+            throw 'Unknown theme, must be "line", "ascii" or "braille"'
+        }
     }
-    # Comma keeps the object intact. A bare hashtable would otherwise unroll.
-    , $script:StonkThemes[$key]
+    $theme
+}
+
+function Resolve-StonkTheme {
+    [CmdletBinding()]
+    param(
+        [string]$Name,
+        [switch]$Explicit
+    )
+
+    $key = 'line'
+    if (-not [string]::IsNullOrWhiteSpace($Name)) {
+        $key = $Name.ToLowerInvariant()
+    }
+    elseif ($Explicit) {
+        throw 'Unknown theme, must be "line", "ascii" or "braille"'
+    }
+
+    # Braille stays opt-in. Ascii is selected only when the default line theme cannot be shown.
+    if (-not $Explicit -and $key -eq 'line' -and -not (Test-StonkUnicodeOutput)) {
+        $key = 'ascii'
+    }
+
+    $theme = Get-StonkTheme -Name $key
+    if ($theme.Name -eq 'line' -and -not (Test-StonkUnicodeOutput)) {
+        $theme.Grid = '.'
+        $theme.Marker = '*'
+    }
+    $theme
 }
 
 function Get-StonkPriceWidth {
@@ -32,92 +100,177 @@ function Get-StonkPriceWidth {
     [Math]::Max(7, $text.Length)
 }
 
-function Get-StonkRow {
+function Get-StonkCloseRange {
+    param($Chart)
+
+    $bars = @($Chart.Bars)
+    if ($bars.Count -eq 0) {
+        throw 'No bars were found to plot'
+    }
+    $min = [double]$bars[0].Close
+    $max = $min
+    foreach ($bar in $bars) {
+        $close = [double]$bar.Close
+        if ($close -lt $min) { $min = $close }
+        if ($close -gt $max) { $max = $close }
+    }
+    [pscustomobject]@{ Min = $min; Max = $max; Bars = $bars }
+}
+
+function Get-StonkFittedRow {
     param(
         [double]$Price,
-        [double]$Low,
-        [double]$High,
+        [double]$Min,
+        [double]$Max,
         [int]$Height
     )
 
-    $range = $High - $Low
-    if ($range -eq 0 -or $Height -le 1) {
-        return [Math]::Floor($Height / 2)
+    if ($Max -eq $Min -or $Height -le 1) {
+        return [int][Math]::Floor($Height / 2)
     }
-
-    $ratio = ($Price - $Low) / $range
+    $ratio = ($Price - $Min) / ($Max - $Min)
     if ($ratio -lt 0) { $ratio = 0 }
     if ($ratio -gt 1) { $ratio = 1 }
-
-    $row = $Height - [int][Math]::Floor($ratio * $Height)
-    if ($row -ge $Height) { $row = $Height - 1 }
-    if ($row -lt 0) { $row = 0 }
+    $row = ($Height - 1) - [int][Math]::Round($ratio * ($Height - 1))
+    if ($row -lt 0) { return 0 }
+    if ($row -ge $Height) { return $Height - 1 }
     $row
 }
 
-function Get-StonkSeries {
-    <#
-    .SYNOPSIS
-        Down-sample bars so they fit the chart width and record each column.
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)]$Chart,
-        [Parameter(Mandatory)][int]$Width
-    )
+function Get-StonkColumnClose {
+    param($Bars, [int]$Width)
 
-    $bars = [System.Collections.Generic.List[object]]::new()
-    foreach ($bar in @($Chart.Bars)) {
-        $bars.Add($bar)
-    }
-
-    $length = $bars.Count
-    if ($length -gt 0 -and $length -lt [Math]::Floor($Width / 5)) {
-        $length = [Math]::Floor($Width / 3)
-        if ($length -lt 1) {
-            $length = 1
+    $count = @($Bars).Count
+    $values = New-Object 'double[]' $Width
+    for ($column = 0; $column -lt $Width; $column++) {
+        if ($count -le 1) {
+            $values[$column] = [double]$Bars[0].Close
+            continue
         }
+        $position = $column * ($count - 1) / ($Width - 1)
+        $index = [int][Math]::Floor($position)
+        $fraction = $position - $index
+        $next = [Math]::Min($index + 1, $count - 1)
+        $start = [double]$Bars[$index].Close
+        $end = [double]$Bars[$next].Close
+        $values[$column] = $start + (($end - $start) * $fraction)
     }
+    , $values
+}
 
-    if ($length -gt $Width -and $bars.Count -gt 0) {
-        $mod = 2 * [int][Math]::Floor($bars.Count / $Width)
-        if ($mod -lt 1) {
-            $mod = 1
-        }
-        $sampled = [System.Collections.Generic.List[object]]::new()
-        for ($i = 0; $i -lt $bars.Count; $i++) {
-            if (($i % $mod) -eq 0) {
-                $sampled.Add($bars[$i])
+function Add-StonkStrokeBit {
+    param($Mask, [int]$Row, [int]$Column, [int]$Bit)
+    $Mask[$Row, $Column] = $Mask[$Row, $Column] -bor $Bit
+}
+
+function Get-StonkStroke {
+    param([int[]]$Rows, [int]$Height, $Glyphs)
+
+    $width = $Rows.Count
+    $mask = New-Object 'int[,]' $Height, $width
+    for ($column = 0; $column -lt ($width - 1); $column++) {
+        $y0 = $Rows[$column]
+        $y1 = $Rows[$column + 1]
+        $next = $column + 1
+        Add-StonkStrokeBit -Mask $mask -Row $y0 -Column $column -Bit 2
+        Add-StonkStrokeBit -Mask $mask -Row $y0 -Column $next -Bit 8
+        if ($y1 -eq $y0) { continue }
+        $step = [Math]::Sign($y1 - $y0)
+        for ($row = $y0; $row -ne $y1; $row += $step) {
+            $toward = $row + $step
+            if ($step -gt 0) {
+                Add-StonkStrokeBit -Mask $mask -Row $row -Column $next -Bit 4
+                Add-StonkStrokeBit -Mask $mask -Row $toward -Column $next -Bit 1
+            }
+            else {
+                Add-StonkStrokeBit -Mask $mask -Row $row -Column $next -Bit 1
+                Add-StonkStrokeBit -Mask $mask -Row $toward -Column $next -Bit 4
             }
         }
-        $bars = $sampled
-        $length = $bars.Count
     }
 
-    $spacing = 1
-    if ($length -gt 0) {
-        $spacing = [int][Math]::Floor($Width / $length)
-    }
-    if ($spacing -lt 1) {
-        $spacing = 1
-    }
-
-    $points = [System.Collections.Generic.List[object]]::new()
-    for ($i = 0; $i -lt $bars.Count; $i++) {
-        $x = $i * $spacing
-        if ($x -ge $Width) {
-            $x = $Width - 1
+    $cell = New-Object 'string[,]' $Height, $width
+    $kind = New-Object 'string[,]' $Height, $width
+    for ($row = 0; $row -lt $Height; $row++) {
+        for ($column = 0; $column -lt $width; $column++) {
+            $bits = $mask[$row, $column]
+            $kind[$row, $column] = 'empty'
+            $cell[$row, $column] = ' '
+            if ($bits -ne 0) {
+                $kind[$row, $column] = 'stroke'
+                if ($Glyphs.ContainsKey($bits)) {
+                    $cell[$row, $column] = [string]$Glyphs[$bits]
+                }
+                else {
+                    $cell[$row, $column] = '+'
+                }
+            }
         }
-        $points.Add([pscustomobject]@{
-            Bar = $bars[$i]
-            X   = $x
-        })
+    }
+    [pscustomobject]@{ Cell = $cell; Kind = $kind }
+}
+
+function Get-StonkBraillePlot {
+    param($Bars, [double]$Min, [double]$Max, [int]$Width, [int]$Height)
+
+    $dotWidth = $Width * 2
+    $dotHeight = $Height * 4
+    $samples = Get-StonkColumnClose -Bars $Bars -Width $dotWidth
+    $rows = New-Object 'int[]' $dotWidth
+    for ($index = 0; $index -lt $dotWidth; $index++) {
+        $rows[$index] = Get-StonkFittedRow -Price $samples[$index] -Min $Min -Max $Max -Height $dotHeight
+    }
+    $dots = New-Object 'bool[,]' $dotHeight, $dotWidth
+    for ($column = 0; $column -lt ($dotWidth - 1); $column++) {
+        $x = $column
+        $y = $rows[$column]
+        $targetX = $column + 1
+        $targetY = $rows[$targetX]
+        $deltaX = [Math]::Abs($targetX - $x)
+        $deltaY = -[Math]::Abs($targetY - $y)
+        $stepY = 1
+        if ($y -ge $targetY) { $stepY = -1 }
+        $remainder = $deltaX + $deltaY
+        while ($true) {
+            if ($x -ge 0 -and $x -lt $dotWidth -and $y -ge 0 -and $y -lt $dotHeight) {
+                $dots[$y, $x] = $true
+            }
+            if ($x -eq $targetX -and $y -eq $targetY) { break }
+            $twice = 2 * $remainder
+            if ($twice -ge $deltaY) { $remainder += $deltaY; $x += 1 }
+            if ($twice -le $deltaX) { $remainder += $deltaX; $y += $stepY }
+        }
     }
 
-    [pscustomobject]@{
-        Points  = $points
-        Spacing = $spacing
+    $bit = @{
+        '0,0' = 0x01; '0,1' = 0x02; '0,2' = 0x04; '0,3' = 0x40
+        '1,0' = 0x08; '1,1' = 0x10; '1,2' = 0x20; '1,3' = 0x80
     }
+    $cell = New-Object 'string[,]' $Height, $Width
+    $kind = New-Object 'string[,]' $Height, $Width
+    for ($row = 0; $row -lt $Height; $row++) {
+        for ($column = 0; $column -lt $Width; $column++) {
+            $mask = 0
+            for ($dotRow = 0; $dotRow -lt 4; $dotRow++) {
+                for ($dotColumn = 0; $dotColumn -lt 2; $dotColumn++) {
+                    $sourceRow = ($row * 4) + $dotRow
+                    $sourceColumn = ($column * 2) + $dotColumn
+                    if ($dots[$sourceRow, $sourceColumn]) {
+                        $mask = $mask -bor $bit["$dotColumn,$dotRow"]
+                    }
+                }
+            }
+            if ($mask -eq 0) {
+                $cell[$row, $column] = ' '
+                $kind[$row, $column] = 'empty'
+            }
+            else {
+                $cell[$row, $column] = [string]([char](0x2800 + $mask))
+                $kind[$row, $column] = 'stroke'
+            }
+        }
+    }
+    [pscustomobject]@{ Cell = $cell; Kind = $kind }
 }
 
 function ConvertTo-StonkLocalTime {
@@ -165,75 +318,89 @@ function Format-StonkChart {
     if ($Width -lt 10) { $Width = 10 }
     if ($Height -lt 2) { $Height = 2 }
 
-    $priceWidth = Get-StonkPriceWidth -High $Chart.High
+    $range = Get-StonkCloseRange -Chart $Chart
+    $priceWidth = [Math]::Max((Get-StonkPriceWidth -High $range.Max), (Get-StonkPriceWidth -High $range.Min))
     $inner = $priceWidth + 1 + $Width
-    $series = Get-StonkSeries -Chart $Chart -Width $Width
+    $samples = Get-StonkColumnClose -Bars $range.Bars -Width $Width
+    $rows = New-Object 'int[]' $Width
+    for ($column = 0; $column -lt $Width; $column++) {
+        $rows[$column] = Get-StonkFittedRow -Price $samples[$column] -Min $range.Min -Max $range.Max -Height $Height
+    }
+
+    if ($Theme.Style -eq 'braille') {
+        $drawn = Get-StonkBraillePlot -Bars $range.Bars -Min $range.Min -Max $range.Max -Width $Width -Height $Height
+    }
+    else {
+        $glyphs = $script:StonkBoxGlyph
+        if ($Theme.Style -eq 'ascii') { $glyphs = $script:StonkAsciiGlyph }
+        $drawn = Get-StonkStroke -Rows $rows -Height $Height -Glyphs $glyphs
+        $cell = $drawn.Cell
+        $kind = $drawn.Kind
+        for ($column = 0; $column -lt $Width; $column++) {
+            $bottom = -1
+            for ($row = 0; $row -lt $Height; $row++) {
+                if ($kind[$row, $column] -eq 'stroke') { $bottom = $row }
+            }
+            for ($row = 0; $row -lt $Height; $row++) {
+                if ($kind[$row, $column] -ne 'empty') { continue }
+                if (-not [string]::IsNullOrEmpty([string]$Theme.Fill) -and $bottom -ge 0 -and $row -gt $bottom) {
+                    $cell[$row, $column] = [string]$Theme.Fill
+                    $kind[$row, $column] = 'fill'
+                }
+                elseif (-not [string]::IsNullOrEmpty([string]$Theme.Grid) -and (($row % 3) -eq 0)) {
+                    $cell[$row, $column] = [string]$Theme.Grid
+                    $kind[$row, $column] = 'grid'
+                }
+            }
+        }
+        if (-not [string]::IsNullOrEmpty([string]$Theme.Marker)) {
+            $cell[$rows[$Width - 1], ($Width - 1)] = [string]$Theme.Marker
+            $kind[$rows[$Width - 1], ($Width - 1)] = 'marker'
+        }
+    }
+
     $colour = 92
     if ($Chart.Change -lt 0) {
         $colour = 91
     }
+    $timePoints = [System.Collections.Generic.List[object]]::new()
+    $barCount = @($range.Bars).Count
+    for ($index = 0; $index -lt $barCount; $index++) {
+        $x = 0
+        if ($barCount -gt 1) {
+            $x = [int][Math]::Round($index * ($Width - 1) / ($barCount - 1))
+        }
+        $timePoints.Add([pscustomobject]@{ Bar = $range.Bars[$index]; X = $x })
+    }
+    $series = [pscustomobject]@{ Points = $timePoints }
 
     $builder = [System.Text.StringBuilder]::new()
     [void]$builder.Append((Get-StonkBorder -Left '┏' -Right '┓' -Width $inner) + "`n")
     [void]$builder.Append(('┃' + (Format-StonkHeader -Chart $Chart -Inner $inner -TimeZone $TimeZone -Colour $colour) + '┃') + "`n")
     [void]$builder.Append((Get-StonkBorder -Left '┣' -Right '┫' -Width $inner) + "`n")
 
-    $grid = New-Object 'string[,]' $Height, $Width
-    $lastX = -1
-    $lastY = -1
-    $lastChar = $null
-    foreach ($point in @($series.Points)) {
-        $y = Get-StonkRow -Price ([double]$point.Bar.Close) -Low ([double]$Chart.Low) -High ([double]$Chart.High) -Height $Height
-        $char = $Theme.Flat
-        if ($lastX -ge 0 -and $point.X -gt $lastX) {
-            if ($lastY -gt $y) {
-                $char = $Theme.Up
-            }
-            elseif ($lastY -lt $y) {
-                $char = $Theme.Down
-            }
-            $currentY = $lastY
-            for ($step = 1; $step -lt ($point.X - $lastX); $step++) {
-                if ($lastY -gt $y -and $currentY -gt $y) { $currentY-- }
-                elseif ($lastY -lt $y -and $currentY -lt $y) { $currentY++ }
-                $column = $lastX + $step
-                if ($column -ge 0 -and $column -lt $Width -and $currentY -ge 0 -and $currentY -lt $Height) {
-                    $grid[$currentY, $column] = $char
-                }
-            }
-            if ($lastChar -eq '╱' -and $char -eq '╲') {
-                $grid[$lastY, $lastX] = 'ʌ'
-            }
-            elseif ($lastChar -eq '╲' -and $char -eq '╱') {
-                $grid[$lastY, $lastX] = '╱'
-            }
-        }
-        if ($point.X -ge 0 -and $point.X -lt $Width) {
-            $grid[$y, $point.X] = $char
-        }
-        $lastX = $point.X
-        $lastY = $y
-        $lastChar = $char
-    }
-
-    $increment = 0.0
-    if ($Height -gt 0) {
-        $increment = ([double]$Chart.High - [double]$Chart.Low) / $Height
-    }
     for ($row = 0; $row -lt $Height; $row++) {
-        $price = [double]$Chart.High - ($increment * $row)
+        $ratio = 1.0
+        if ($Height -gt 1) { $ratio = 1 - ($row / ($Height - 1)) }
+        $price = $range.Min + (($range.Max - $range.Min) * $ratio)
         $label = (Format-StonkNumber $price).PadLeft($priceWidth)
         $plot = [System.Text.StringBuilder]::new()
         for ($column = 0; $column -lt $Width; $column++) {
-            $cell = $grid[$row, $column]
-            if ([string]::IsNullOrEmpty($cell)) {
-                [void]$plot.Append(' ')
+            $plotKind = $drawn.Kind[$row, $column]
+            $plotCell = [string]$drawn.Cell[$row, $column]
+            if ($plotKind -eq 'stroke') {
+                [void]$plot.Append("`e[${colour}m$plotCell")
+            }
+            elseif ($plotKind -eq 'fill' -or $plotKind -eq 'grid' -or $plotKind -eq 'marker') {
+                [void]$plot.Append("`e[90m$plotCell")
             }
             else {
-                [void]$plot.Append($cell)
+                if ([string]::IsNullOrEmpty($plotCell)) { $plotCell = ' ' }
+                [void]$plot.Append($plotCell)
             }
         }
-        [void]$builder.Append(('┃{0}│{1}{2}{3}┃' -f $label, "`e[${colour}m", $plot.ToString(), "`e[0m") + "`n")
+        [void]$plot.Append("`e[0m")
+        [void]$builder.Append(('┃{0}│{1}┃' -f $label, $plot.ToString()) + "`n")
     }
 
     [void]$builder.Append((Get-StonkBorder -Left '┣' -Right '┫' -Width $inner) + "`n")
