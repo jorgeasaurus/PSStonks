@@ -1,0 +1,558 @@
+BeforeAll {
+    $manifest = Join-Path $PSScriptRoot '..' 'PSStonks.psd1'
+    Import-Module $manifest -Force
+
+    function script:New-YahooResponse {
+    param(
+        [double[]]$Close,
+        [double]$Previous = 100,
+        [long]$Start = 1767366240,
+        [int]$Step = 900,
+        [double[]]$High,
+        [double[]]$Low
+    )
+
+    $timestamps = for ($i = 0; $i -lt $Close.Count; $i++) { $Start + ($i * $Step) }
+    if (-not $High) {
+        $High = foreach ($price in $Close) {
+            if ($null -eq $price) { $null } else { $price + 1 }
+        }
+    }
+    if (-not $Low) {
+        $Low = foreach ($price in $Close) {
+            if ($null -eq $price) { $null } else { $price - 1 }
+        }
+    }
+
+    [pscustomobject]@{
+        chart = [pscustomobject]@{
+            result = @(
+                [pscustomobject]@{
+                    meta = [pscustomobject]@{
+                        currency           = 'USD'
+                        symbol             = 'AMD'
+                        exchangeName       = 'NMS'
+                        chartPreviousClose = $Previous
+                    }
+                    timestamp  = @($timestamps)
+                    indicators = [pscustomobject]@{
+                        quote = @(
+                            [pscustomobject]@{
+                                open   = @($Close)
+                                high   = @($High)
+                                low    = @($Low)
+                                close  = @($Close)
+                                volume = @(foreach ($price in $Close) { 1000 })
+                            }
+                        )
+                    }
+                }
+            )
+            error = $null
+        }
+    }
+}
+
+    function script:Get-PlainChart {
+        param([string]$Text)
+        $Text -replace "`e\[[0-9;]*m", ''
+    }
+}
+
+Describe 'Resolve-StonkQuery' {
+    BeforeAll {
+        $script:Now = Get-Date -Year 2026 -Month 6 -Day 15 -Hour 15 -Minute 30 -Second 0
+    }
+
+    It 'defaults to a 15 minute intraday query' {
+        InModuleScope PSStonks -Parameters @{ Now = $script:Now } {
+            param($Now)
+            $query = Resolve-StonkQuery -Now $Now
+            $query.Interval | Should -Be '15m'
+            $query.Start | Should -BeNullOrEmpty
+            $query.End | Should -BeNullOrEmpty
+            $query.Extra | Should -BeFalse
+        }
+    }
+
+    It 'keeps pre and post market only when the window is open' {
+        InModuleScope PSStonks -Parameters @{ Now = $script:Now } {
+            param($Now)
+            (Resolve-StonkQuery -Now $Now -Extra).Extra | Should -BeTrue
+            (Resolve-StonkQuery -Now $Now -Week -Extra).Extra | Should -BeFalse
+        }
+    }
+
+    It 'uses 1 hour bars for the last week' {
+        InModuleScope PSStonks -Parameters @{ Now = $script:Now } {
+            param($Now)
+            $query = Resolve-StonkQuery -Now $Now -Week -Interval '15m'
+            $query.Interval | Should -Be '1h'
+            $query.Start.ToString('yyyy-MM-dd HH:mm') | Should -Be $Now.AddDays(-7).ToString('yyyy-MM-dd HH:mm')
+            $query.End.ToString('yyyy-MM-dd HH:mm') | Should -Be $Now.ToString('yyyy-MM-dd HH:mm')
+        }
+    }
+
+    It 'uses 5 day bars for the last year and lets that beat week' {
+        InModuleScope PSStonks -Parameters @{ Now = $script:Now } {
+            param($Now)
+            $query = Resolve-StonkQuery -Now $Now -Year -Week
+            $query.Interval | Should -Be '5d'
+            $query.Start.ToString('yyyy-MM-dd') | Should -Be '2025-06-15'
+        }
+    }
+
+    It 'starts year to date on 1 January' {
+        InModuleScope PSStonks -Parameters @{ Now = $script:Now } {
+            param($Now)
+            $query = Resolve-StonkQuery -Now $Now -YearToDate
+            $query.Interval | Should -Be '5d'
+            $query.Start.ToString('yyyy-MM-dd HH:mm') | Should -Be '2026-01-01 00:00'
+        }
+    }
+
+    It 'selects the calendar day N days ago without changing the interval' {
+        InModuleScope PSStonks -Parameters @{ Now = $script:Now } {
+            param($Now)
+            $query = Resolve-StonkQuery -Now $Now -Days 4 -Year
+            $query.Interval | Should -Be '5d'
+            $query.Start.ToString('yyyy-MM-dd HH:mm') | Should -Be '2026-06-11 00:00'
+            $query.End.ToString('yyyy-MM-dd HH:mm') | Should -Be '2026-06-11 23:00'
+        }
+    }
+
+    It 'rejects an unknown interval' {
+        InModuleScope PSStonks {
+            { Resolve-StonkQuery -Interval '10m' } | Should -Throw -ExpectedMessage '*Unknown interval*'
+        }
+    }
+}
+
+Describe 'Get-YahooChartUri' {
+    It 'builds the Yahoo v8 chart URL' {
+        InModuleScope PSStonks {
+            $uri = Get-YahooChartUri -Symbol 'amd' -Interval '15m' -Extra $false
+            $uri | Should -Be 'https://query1.finance.yahoo.com/v8/finance/chart/amd?interval=15m&includePrePost=false&region=US&corsDomain=com.finance.yahoo'
+        }
+    }
+
+    It 'escapes the symbol and adds the window' {
+        InModuleScope PSStonks {
+            $start = [datetime]::new(2026, 1, 2, 15, 0, 0, [DateTimeKind]::Utc)
+            $uri = Get-YahooChartUri -Symbol '^GSPC' -Interval '1d' -Start $start -Extra $true
+            $uri | Should -Match 'chart/%5EGSPC\?'
+            $uri | Should -Match 'includePrePost=true'
+            $expected = [DateTimeOffset]::new($start, [TimeSpan]::Zero).ToUnixTimeSeconds()
+            $uri | Should -Match "period1=$expected"
+        }
+    }
+}
+
+Describe 'ConvertFrom-YahooChart' {
+    It 'reads a Yahoo chart payload into price, change, and bars' {
+        $json = @'
+{"chart":{"result":[{"meta":{"currency":"USD","symbol":"AMD","exchangeName":"NMS","chartPreviousClose":100.0},"timestamp":[1767366240,1767367140],"indicators":{"quote":[{"open":[100.0,110.0],"high":[101.0,111.0],"low":[99.0,109.0],"close":[100.0,110.0],"volume":[1,1]}]}}],"error":null}}
+'@
+        InModuleScope PSStonks -Parameters @{ Json = $json } {
+            param($Json)
+            $chart = ConvertFrom-YahooChart -Symbol 'amd' -Response ($Json | ConvertFrom-Json) -Interval '15m'
+            $chart.Ticker | Should -Be 'AMD'
+            $chart.Exchange | Should -Be 'NMS'
+            $chart.Currency | Should -Be 'USD'
+            $chart.Close | Should -Be 110
+            $chart.High | Should -Be 111
+            $chart.Low | Should -Be 99
+            '{0:F2}' -f $chart.Change | Should -Be '10.00'
+            '{0:F2}' -f $chart.ChangeVal | Should -Be '10.00'
+            $chart.Prev | Should -Be 100
+            @($chart.Bars).Count | Should -Be 2
+        }
+    }
+
+    It 'skips null and zero closes when measuring high and low' {
+        $response = [pscustomobject]@{
+            chart = [pscustomobject]@{
+                result = @(
+                    [pscustomobject]@{
+                        meta = [pscustomobject]@{
+                            currency           = 'USD'
+                            exchangeName       = 'NMS'
+                            chartPreviousClose = 100
+                        }
+                        timestamp  = @(1000, 2000, 3000, 4000)
+                        indicators = [pscustomobject]@{
+                            quote = @(
+                                [pscustomobject]@{
+                                    close = @(10, 0, $null, 12)
+                                    high  = @(11, 99, 50, 13)
+                                    low   = @(9, 1, 40, 8)
+                                }
+                            )
+                        }
+                    }
+                )
+                error = $null
+            }
+        }
+        InModuleScope PSStonks -Parameters @{ Response = $response } {
+            param($Response)
+            $chart = ConvertFrom-YahooChart -Symbol 'AMD' -Response $Response -Interval '1d'
+            @($chart.Bars).Count | Should -Be 2
+            $chart.Close | Should -Be 12
+            $chart.High | Should -Be 13
+            $chart.Low | Should -Be 8
+        }
+    }
+
+    It 'drops bars after the requested end' {
+        $response = New-YahooResponse -Close @(10, 11, 12, 13) -Start 1000 -Step 1000
+        $end = [DateTimeOffset]::FromUnixTimeSeconds(2500).UtcDateTime
+        InModuleScope PSStonks -Parameters @{ Response = $response; End = $end } {
+            param($Response, $End)
+            $chart = ConvertFrom-YahooChart -Symbol 'AMD' -Response $Response -Interval '15m' -End $End
+            @($chart.Bars).Count | Should -Be 2
+            $chart.Close | Should -Be 11
+        }
+    }
+
+    It 'reports a Yahoo error description' {
+        $response = [pscustomobject]@{
+            chart = [pscustomobject]@{
+                result = $null
+                error  = [pscustomobject]@{ code = 'Not Found'; description = 'No data found, symbol may be delisted' }
+            }
+        }
+        InModuleScope PSStonks -Parameters @{ Response = $response } {
+            param($Response)
+            { ConvertFrom-YahooChart -Symbol 'NOPE' -Response $Response } | Should -Throw -ExpectedMessage '*No data found, symbol may be delisted*'
+        }
+    }
+
+    It 'fails when no bars survive' {
+        $response = New-YahooResponse -Close @(0, 0) -High @(1, 1) -Low @(0, 0)
+        InModuleScope PSStonks -Parameters @{ Response = $response } {
+            param($Response)
+            { ConvertFrom-YahooChart -Symbol 'AMD' -Response $Response } | Should -Throw -ExpectedMessage '*No bars were found for this time period for AMD*'
+        }
+    }
+}
+
+Describe 'Get-YahooChart fallback' {
+    It 'retries a thin 15 minute response at 5 minutes and then daily' {
+        $thin = New-YahooResponse -Close @(1, 2, 3)
+        $thinner = New-YahooResponse -Close @(4)
+        $daily = New-YahooResponse -Close @(10, 11, 12, 13, 14, 15, 16, 17, 18, 19)
+        InModuleScope PSStonks -Parameters @{ Thin = $thin; Thinner = $thinner; Daily = $daily } {
+            param($Thin, $Thinner, $Daily)
+            $script:Calls = [System.Collections.Generic.List[string]]::new()
+            Mock Invoke-RestMethod {
+                $script:Calls.Add([string]$Uri)
+                if ($Uri -match 'interval=15m') { return $Thin }
+                if ($Uri -match 'interval=5m') { return $Thinner }
+                return $Daily
+            }
+            $chart = Get-YahooChart -Symbol 'zzz' -Interval '15m'
+            @($script:Calls).Count | Should -Be 3
+            $script:Calls[2] | Should -Match 'interval=1d'
+            $chart.Interval | Should -Be '1d'
+            @($chart.Bars).Count | Should -Be 10
+            $chart.Ticker | Should -Be 'ZZZ'
+        }
+    }
+
+    It 'does not retry when 15 minute data is already usable' {
+        $enough = New-YahooResponse -Close @(10, 11, 12, 13, 14, 15, 16, 17)
+        InModuleScope PSStonks -Parameters @{ Enough = $enough } {
+            param($Enough)
+            $script:Calls = [System.Collections.Generic.List[string]]::new()
+            Mock Invoke-RestMethod {
+                $script:Calls.Add([string]$Uri)
+                $Enough
+            }
+            $chart = Get-YahooChart -Symbol 'AMD' -Interval '15m'
+            @($script:Calls).Count | Should -Be 1
+            $chart.Interval | Should -Be '15m'
+        }
+    }
+}
+
+Describe 'Format-StonkChart' {
+    BeforeAll {
+        $script:Zone = [TimeZoneInfo]::Utc
+        $script:Rising = [pscustomobject]@{
+            Ticker    = 'AMD'
+            Exchange  = 'NMS'
+            Currency  = 'USD'
+            High      = 12.0
+            Low       = 10.0
+            Close     = 12.0
+            Prev      = 10.0
+            Change    = 20.0
+            ChangeVal = 2.0
+            Bars      = @(
+                [pscustomobject]@{ Timestamp = [datetime]::new(2026, 1, 2, 15, 4, 0, [DateTimeKind]::Utc); Close = 10.0 }
+                [pscustomobject]@{ Timestamp = [datetime]::new(2026, 1, 2, 15, 19, 0, [DateTimeKind]::Utc); Close = 11.0 }
+                [pscustomobject]@{ Timestamp = [datetime]::new(2026, 1, 2, 15, 34, 0, [DateTimeKind]::Utc); Close = 12.0 }
+            )
+        }
+        $script:Falling = [pscustomobject]@{
+            Ticker    = 'AMD'
+            Exchange  = 'NMS'
+            Currency  = 'USD'
+            High      = 20.0
+            Low       = 10.0
+            Close     = 10.0
+            Prev      = 20.0
+            Change    = -50.0
+            ChangeVal = -10.0
+            Bars      = @(
+                [pscustomobject]@{ Timestamp = [datetime]::new(2026, 1, 2, 15, 4, 0, [DateTimeKind]::Utc); Close = 20.0 }
+                [pscustomobject]@{ Timestamp = [datetime]::new(2026, 1, 2, 16, 4, 0, [DateTimeKind]::Utc); Close = 15.0 }
+                [pscustomobject]@{ Timestamp = [datetime]::new(2026, 1, 2, 17, 4, 0, [DateTimeKind]::Utc); Close = 10.0 }
+            )
+        }
+    }
+
+    It 'draws a green rising line chart with price and time' {
+        InModuleScope PSStonks -Parameters @{ Chart = $script:Rising; Zone = $script:Zone } {
+            param($Chart, $Zone)
+            $theme = Get-StonkTheme -Name 'line'
+            $text = Format-StonkChart -Chart $Chart -Width 72 -Height 8 -Theme $theme -TimeZone $Zone
+            $text | Should -Match '\[92m'
+            $text | Should -Not -Match '\[91m'
+            $text | Should -Match '╱'
+            $plain = $text -replace "`e\[[0-9;]*m", ''
+            $plain | Should -Match 'AMD'
+            $plain | Should -Match '12\.00 USD \(20\.00% \| 2\.00\)'
+            $plain | Should -Match 'Prev: 10\.00'
+            $plain | Should -Match 'NMS'
+            $plain | Should -Match 'Fri 02/01/2026 15:34'
+            $plain | Should -Match '3\.04pm'
+            $lines = @($plain -split "`n" | Where-Object { $_ -ne '' })
+            @($lines | ForEach-Object { $_.Length } | Select-Object -Unique).Count | Should -Be 1
+            ($plain -split "`n" | Where-Object { $_ -match '│' }).Count | Should -Be 8
+        }
+    }
+
+    It 'draws a red falling chart' {
+        InModuleScope PSStonks -Parameters @{ Chart = $script:Falling; Zone = $script:Zone } {
+            param($Chart, $Zone)
+            $text = Format-StonkChart -Chart $Chart -Width 40 -Height 6 -Theme (Get-StonkTheme -Name 'line') -TimeZone $Zone
+            $text | Should -Match '\[91m'
+            $text | Should -Not -Match '\[92m'
+            $text | Should -Match '╲'
+            ($text -replace "`e\[[0-9;]*m", '') | Should -Match '-50\.00%'
+        }
+    }
+
+    It 'supports dot and icon themes and rejects anything else' {
+        InModuleScope PSStonks -Parameters @{ Chart = $script:Rising; Zone = $script:Zone } {
+            param($Chart, $Zone)
+            $dot = Format-StonkChart -Chart $Chart -Width 40 -Height 6 -Theme (Get-StonkTheme -Name 'dot') -TimeZone $Zone
+            $dot | Should -Match '·'
+            $dot | Should -Not -Match '╱'
+            $icon = Format-StonkChart -Chart $Chart -Width 40 -Height 6 -Theme (Get-StonkTheme -Name 'ICON') -TimeZone $Zone
+            $icon | Should -Match '⬆'
+            { Get-StonkTheme -Name 'candle' } | Should -Throw -ExpectedMessage '*Unknown theme*'
+        }
+    }
+
+    It 'labels ranges longer than a day with the calendar date' {
+        $chart = [pscustomobject]@{
+            Ticker = 'AMD'; Exchange = 'NMS'; Currency = 'USD'
+            High = 12.0; Low = 10.0; Close = 12.0; Prev = 10.0; Change = 20.0; ChangeVal = 2.0
+            Bars = @(
+                [pscustomobject]@{ Timestamp = [datetime]::new(2026, 1, 2, 0, 0, 0, [DateTimeKind]::Utc); Close = 10.0 }
+                [pscustomobject]@{ Timestamp = [datetime]::new(2026, 2, 2, 0, 0, 0, [DateTimeKind]::Utc); Close = 12.0 }
+            )
+        }
+        InModuleScope PSStonks -Parameters @{ Chart = $chart; Zone = $script:Zone } {
+            param($Chart, $Zone)
+            $text = Format-StonkChart -Chart $Chart -Width 40 -Height 4 -Theme (Get-StonkTheme -Name 'line') -TimeZone $Zone
+            $plain = $text -replace "`e\[[0-9;]*m", ''
+            $plain | Should -Match '2 Jan'
+            $plain | Should -Match '2 Feb'
+        }
+    }
+
+    It 'down-samples a long series to the chart width and spreads a short one' {
+        $closes = 1..100 | ForEach-Object { [double]$_ }
+        $bars = for ($i = 0; $i -lt $closes.Count; $i++) {
+            [pscustomobject]@{
+                Timestamp = [datetime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc).AddHours($i)
+                Close     = $closes[$i]
+            }
+        }
+        $long = [pscustomobject]@{
+            Ticker = 'AMD'; Exchange = 'NMS'; Currency = 'USD'
+            High = 100.0; Low = 1.0; Close = 100.0; Prev = 1.0; Change = 1.0; ChangeVal = 1.0
+            Bars = $bars
+        }
+        $short = [pscustomobject]@{
+            Ticker = 'AMD'; Exchange = 'NMS'; Currency = 'USD'
+            High = 4.0; Low = 1.0; Close = 4.0; Prev = 1.0; Change = 1.0; ChangeVal = 1.0
+            Bars = @($bars | Select-Object -First 4)
+        }
+        InModuleScope PSStonks -Parameters @{ Long = $long; Short = $short } {
+            param($Long, $Short)
+            $sampled = @(Get-StonkSeries -Chart $Long -Width 30).Points
+            $sampled.Count | Should -BeLessOrEqual 30
+            $sampled.Count | Should -BeLessThan 100
+            $spread = @(Get-StonkSeries -Chart $Short -Width 60).Points
+            $spread[1].X | Should -Be 3
+        }
+    }
+
+    It 'places two charts side by side' {
+        InModuleScope PSStonks -Parameters @{ Chart = $script:Rising; Zone = $script:Zone } {
+            param($Chart, $Zone)
+            $theme = Get-StonkTheme -Name 'line'
+            $left = Format-StonkChart -Chart $Chart -Width 20 -Height 4 -Theme $theme -TimeZone $Zone
+            $other = $Chart.PSObject.Copy()
+            $other.Ticker = 'MSFT'
+            $right = Format-StonkChart -Chart $other -Width 20 -Height 4 -Theme $theme -TimeZone $Zone
+            $joined = Join-StonkChart -Charts @($left, $right) -Columns 2
+            $line = @($joined -split "`n" | Where-Object { $_ -match 'AMD' } | Select-Object -First 1)
+            $line | Should -Match 'AMD'
+            $line | Should -Match 'MSFT'
+            $line | Should -Match '   '
+        }
+    }
+}
+
+Describe 'config and Get-Stonk' {
+    BeforeAll {
+        $script:ConfigDir = Join-Path ([System.IO.Path]::GetTempPath()) ('psstonks-tests-' + [guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $script:ConfigDir | Out-Null
+    }
+
+    AfterAll {
+        if (Test-Path $script:ConfigDir) {
+            Remove-Item -LiteralPath $script:ConfigDir -Recurse -Force
+        }
+    }
+
+    It 'stores favourites in the JSON config and removes them case-insensitively' {
+        $path = Join-Path $script:ConfigDir 'roundtrip.json'
+        $payload = New-YahooResponse -Close @(10, 11, 12, 13, 14, 15, 16, 17)
+        InModuleScope PSStonks -Parameters @{ Path = $path; Payload = $payload } {
+            param($Path, $Payload)
+            Mock Invoke-RestMethod { $Payload }
+            Get-Stonk -Save 'amd' -Name 'Advanced Micro Devices' -ConfigPath $Path | Should -Be 'Saved AMD (Advanced Micro Devices)'
+            $saved = Read-StonkConfig -ConfigPath $Path
+            $saved.favourites['AMD'] | Should -Be 'Advanced Micro Devices'
+            Get-Stonk -Remove 'amd' -ConfigPath $Path | Should -Be 'Removed AMD from favourites'
+            @(Read-StonkConfig -ConfigPath $Path).favourites.Keys.Count | Should -Be 0
+            Get-Stonk -Remove 'AMD' -ConfigPath $Path | Should -Be 'AMD was not in favourites'
+        }
+    }
+
+    It 'does not save a ticker Yahoo cannot chart' {
+        $path = Join-Path $script:ConfigDir 'reject.json'
+        $errorBody = [pscustomobject]@{
+            chart = [pscustomobject]@{
+                result = $null
+                error  = [pscustomobject]@{ description = 'No data found' }
+            }
+        }
+        InModuleScope PSStonks -Parameters @{ Path = $path; ErrorBody = $errorBody } {
+            param($Path, $ErrorBody)
+            Mock Invoke-RestMethod { $ErrorBody }
+            { Get-Stonk -Save 'NOPE' -ConfigPath $Path } | Should -Throw -ExpectedMessage '*No data found*'
+            Test-Path -LiteralPath $Path | Should -BeFalse
+        }
+    }
+
+    It 'charts one or more tickers and saved favourites' {
+        $path = Join-Path $script:ConfigDir 'charts.json'
+        $payload = New-YahooResponse -Close @(100, 101, 102, 103, 104, 105, 106, 110) -Previous 100
+        InModuleScope PSStonks -Parameters @{ Path = $path; Payload = $payload } {
+            param($Path, $Payload)
+            Mock Invoke-RestMethod { $Payload }
+            Get-Stonk -ConfigPath $Path | Should -Match 'No favourites added'
+            $saved = Get-Stonk -Save 'MSFT' -ConfigPath $Path
+            $saved | Should -Be 'Saved MSFT (MSFT)'
+            $favourite = Get-Stonk -ConfigPath $Path -Width 30 -Height 5
+            $favourite | Should -Match 'MSFT'
+            ($favourite -split "`n" | Where-Object { $_ -match '│' }).Count | Should -Be 5
+
+            $pair = Get-Stonk -Symbol AMD, MSFT -Columns 2 -Width 24 -Height 4 -ConfigPath $Path
+            $header = @($pair -split "`n" | Where-Object { $_ -match 'AMD' } | Select-Object -First 1)
+            $header | Should -Match 'MSFT'
+
+            $week = Get-Stonk -Symbol AMD -Week -Extra -Width 24 -Height 4 -ConfigPath $Path
+            $week | Should -Match 'AMD'
+        }
+    }
+
+    It 'requests the week window from Yahoo and can include the extra session' {
+        $path = Join-Path $script:ConfigDir 'range.json'
+        $payload = New-YahooResponse -Close @(10, 11, 12, 13, 14, 15, 16, 17)
+        InModuleScope PSStonks -Parameters @{ Path = $path; Payload = $payload } {
+            param($Path, $Payload)
+            $script:Calls = [System.Collections.Generic.List[string]]::new()
+            Mock Invoke-RestMethod {
+                $script:Calls.Add([string]$Uri)
+                $Payload
+            }
+            $null = Get-Stonk -Symbol AMD -Week -Extra -ConfigPath $Path -Width 30 -Height 4
+            $script:Calls[0] | Should -Match 'interval=1h'
+            $script:Calls[0] | Should -Match 'period1='
+            $script:Calls[0] | Should -Match 'includePrePost=false'
+
+            $script:Calls.Clear()
+            $null = Get-Stonk -Symbol AMD -Extra -ConfigPath $Path -Width 30 -Height 4
+            $script:Calls[0] | Should -Match 'interval=15m'
+            $script:Calls[0] | Should -Match 'includePrePost=true'
+            $script:Calls[0] | Should -Not -Match 'period1='
+        }
+    }
+
+    It 'uses the config theme and favourite height' {
+        $path = Join-Path $script:ConfigDir 'theme.json'
+        @{
+            defaultTheme     = 'dot'
+            favouritesHeight = 4
+            standaloneHeight = 6
+            favourites       = @{ AMD = 'Advanced Micro Devices' }
+        } | ConvertTo-Json | Set-Content -LiteralPath $path -Encoding utf8
+        $payload = New-YahooResponse -Close @(10, 11, 12, 13, 14, 15, 16, 18) -Previous 10
+        InModuleScope PSStonks -Parameters @{ Path = $path; Payload = $payload } {
+            param($Path, $Payload)
+            Mock Invoke-RestMethod { $Payload }
+            $text = Get-Stonk -ConfigPath $Path -Width 36
+            $text | Should -Match '·'
+            $text | Should -Not -Match '╱'
+            ($text -split "`n" | Where-Object { $_ -match '│' }).Count | Should -Be 4
+        }
+    }
+
+    It 'honours an explicit config path and PSSTONKS_CONFIG' {
+        InModuleScope PSStonks {
+            Get-StonkConfigPath -ConfigPath '/tmp/explicit.json' | Should -Be '/tmp/explicit.json'
+        }
+        $previous = $env:PSSTONKS_CONFIG
+        try {
+            $env:PSSTONKS_CONFIG = '/tmp/from-env.json'
+            InModuleScope PSStonks {
+                Get-StonkConfigPath | Should -Be '/tmp/from-env.json'
+            }
+        }
+        finally {
+            if ($null -eq $previous) {
+                Remove-Item Env:PSSTONKS_CONFIG -ErrorAction SilentlyContinue
+            }
+            else {
+                $env:PSSTONKS_CONFIG = $previous
+            }
+        }
+    }
+
+    It 'prints the module version and keeps private commands private' {
+        InModuleScope PSStonks {
+            Get-Stonk -Version | Should -Be 'PSStonks 1.0.0'
+        }
+        (Get-Command -Module PSStonks -CommandType Function).Name | Should -Be 'Get-Stonk'
+        { Get-Stonk -Symbol AMD -Theme 'nope' -ConfigPath (Join-Path $script:ConfigDir 'unused.json') } | Should -Throw -ExpectedMessage '*Unknown theme*'
+    }
+}
