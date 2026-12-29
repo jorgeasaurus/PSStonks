@@ -52,7 +52,7 @@ function Read-StonkConfig {
     }
 
     try {
-        $parsed = $raw | ConvertFrom-Json -AsHashtable
+        $parsed = $raw | ConvertFrom-Json -AsHashtable -NoEnumerate
     }
     catch {
         throw "Could not read config at ${path}: $($_.Exception.Message)"

@@ -748,12 +748,15 @@ Describe 'config and Get-Stonk' {
     It 'rejects non-object JSON in config.json cleanly' {
         $arrayPath = Join-Path $script:ConfigDir 'array.json'
         Set-Content -LiteralPath $arrayPath -Value '["AMD", "MSFT"]' -Encoding utf8
+        $singleObjArrayPath = Join-Path $script:ConfigDir 'single-obj-array.json'
+        Set-Content -LiteralPath $singleObjArrayPath -Value '[{"defaultTheme":"ascii"}]' -Encoding utf8
         $scalarPath = Join-Path $script:ConfigDir 'scalar.json'
         Set-Content -LiteralPath $scalarPath -Value '"just a string"' -Encoding utf8
 
-        InModuleScope PSStonks -Parameters @{ ArrayPath = $arrayPath; ScalarPath = $scalarPath } {
-            param($ArrayPath, $ScalarPath)
+        InModuleScope PSStonks -Parameters @{ ArrayPath = $arrayPath; SingleObjArrayPath = $singleObjArrayPath; ScalarPath = $scalarPath } {
+            param($ArrayPath, $SingleObjArrayPath, $ScalarPath)
             { Read-StonkConfig -ConfigPath $ArrayPath } | Should -Throw -ExpectedMessage '*expected a JSON object*'
+            { Read-StonkConfig -ConfigPath $SingleObjArrayPath } | Should -Throw -ExpectedMessage '*expected a JSON object*'
             { Read-StonkConfig -ConfigPath $ScalarPath } | Should -Throw -ExpectedMessage '*expected a JSON object*'
         }
     }
