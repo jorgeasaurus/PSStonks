@@ -18,7 +18,7 @@ function Get-Stonk {
         Week, Year, and YearToDate choose their own interval.
 
     .PARAMETER Days
-        Chart the local calendar day this many days ago, from 00:00 through 23:00.
+        Chart the local calendar day this many days ago, from 00:00 through 23:59:59.
 
     .PARAMETER Week
         Chart the last 7 days with 1 hour bars.
@@ -144,7 +144,7 @@ function Get-Stonk {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($Save)) {
-        if ($Save -match '[\s\?\&\/\#]') {
+        if (-not (Test-StonkSymbol -Symbol $Save)) {
             throw "Invalid symbol '$Save'"
         }
         $null = Get-YahooChart -Symbol $Save -Interval '15m'
@@ -157,12 +157,22 @@ function Get-Stonk {
         $symbols = @($Symbol | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
     foreach ($item in $symbols) {
-        if ($item -match '[\s\?\&\/\#]') {
+        if (-not (Test-StonkSymbol -Symbol $item)) {
             throw "Invalid symbol '$item'"
         }
     }
 
-    $query = Resolve-StonkQuery -Interval $Interval -Week:$Week -Year:$Year -YearToDate:$YearToDate -Days $Days -Extra:$Extra
+    $queryParams = @{
+        Interval   = $Interval
+        Week       = $Week
+        Year       = $Year
+        YearToDate = $YearToDate
+        Extra      = $Extra
+    }
+    if ($PSBoundParameters.ContainsKey('Days')) {
+        $queryParams['Days'] = $Days
+    }
+    $query = Resolve-StonkQuery @queryParams
     $config = Read-StonkConfig -ConfigPath $ConfigPath
     $explicitTheme = $PSBoundParameters.ContainsKey('Theme')
     $requestedTheme = [string]$config.defaultTheme
@@ -184,6 +194,10 @@ function Get-Stonk {
         foreach ($favourite in $favouriteSymbols) {
             try {
                 $data = Get-StonkChartData -Symbol $favourite -Query $query
+                $favName = [string]$config.favourites[$favourite]
+                if (-not [string]::IsNullOrWhiteSpace($favName) -and $favName -ne [string]$data.Ticker) {
+                    $data | Add-Member -NotePropertyName 'DisplayName' -NotePropertyValue $favName -Force
+                }
                 $charts.Add((Format-StonkChart -Chart $data -Width $Width -Height $plotHeight -Theme $chartTheme))
             }
             catch {
@@ -197,8 +211,19 @@ function Get-Stonk {
             $plotHeight = $Height
         }
         foreach ($item in $symbols) {
-            $data = Get-StonkChartData -Symbol $item -Query $query
-            $charts.Add((Format-StonkChart -Chart $data -Width $Width -Height $plotHeight -Theme $chartTheme))
+            if ($symbols.Count -gt 1) {
+                try {
+                    $data = Get-StonkChartData -Symbol $item -Query $query
+                    $charts.Add((Format-StonkChart -Chart $data -Width $Width -Height $plotHeight -Theme $chartTheme))
+                }
+                catch {
+                    Write-Warning $_.Exception.Message
+                }
+            }
+            else {
+                $data = Get-StonkChartData -Symbol $item -Query $query
+                $charts.Add((Format-StonkChart -Chart $data -Width $Width -Height $plotHeight -Theme $chartTheme))
+            }
         }
     }
 

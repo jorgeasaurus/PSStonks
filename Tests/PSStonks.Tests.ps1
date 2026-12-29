@@ -116,8 +116,16 @@ Describe 'Resolve-StonkQuery' {
             param($Now)
             $query = Resolve-StonkQuery -Now $Now -Days 4 -Year
             $query.Interval | Should -Be '5d'
-            $query.Start.ToString('yyyy-MM-dd HH:mm') | Should -Be '2026-06-11 00:00'
-            $query.End.ToString('yyyy-MM-dd HH:mm') | Should -Be '2026-06-11 23:00'
+            $query.Start.ToString('yyyy-MM-dd HH:mm:ss') | Should -Be '2026-06-11 00:00:00'
+            $query.End.ToString('yyyy-MM-dd HH:mm:ss') | Should -Be '2026-06-11 23:59:59'
+        }
+    }
+
+    It 'rejects non-positive Days values' {
+        InModuleScope PSStonks -Parameters @{ Now = $script:Now } {
+            param($Now)
+            { Resolve-StonkQuery -Now $Now -Days 0 } | Should -Throw -ExpectedMessage '*positive integer*'
+            { Resolve-StonkQuery -Now $Now -Days -3 } | Should -Throw -ExpectedMessage '*positive integer*'
         }
     }
 
@@ -235,6 +243,17 @@ Describe 'ConvertFrom-YahooChart' {
             { ConvertFrom-YahooChart -Symbol 'AMD' -Response $Response } | Should -Throw -ExpectedMessage '*No bars were found for this time period for AMD*'
         }
     }
+
+    It 'sets both Change and ChangeVal to zero when chartPreviousClose is zero' {
+        $response = New-YahooResponse -Close @(42.5, 45.0) -Previous 0
+        InModuleScope PSStonks -Parameters @{ Response = $response } {
+            param($Response)
+            $chart = ConvertFrom-YahooChart -Symbol 'AMD' -Response $Response -Interval '15m'
+            $chart.Prev | Should -Be 0
+            $chart.Change | Should -Be 0
+            $chart.ChangeVal | Should -Be 0
+        }
+    }
 }
 
 Describe 'Get-YahooChart fallback' {
@@ -257,6 +276,55 @@ Describe 'Get-YahooChart fallback' {
             $chart.Interval | Should -Be '1d'
             @($chart.Bars).Count | Should -Be 10
             $chart.Ticker | Should -Be 'ZZZ'
+        }
+    }
+
+    It 'preserves Extra on 5 minute retry' {
+        $thin = New-YahooResponse -Close @(1, 2, 3)
+        $fiveMin = New-YahooResponse -Close @(1, 2, 3, 4, 5, 6, 7, 8)
+        InModuleScope PSStonks -Parameters @{ Thin = $thin; FiveMin = $fiveMin } {
+            param($Thin, $FiveMin)
+            $script:Calls = [System.Collections.Generic.List[string]]::new()
+            Mock Invoke-RestMethod {
+                $script:Calls.Add([string]$Uri)
+                if ($Uri -match 'interval=15m') { return $Thin }
+                return $FiveMin
+            }
+            $chart = Get-YahooChart -Symbol 'AMD' -Interval '15m' -Extra $true
+            @($script:Calls).Count | Should -Be 2
+            $script:Calls[1] | Should -Match 'interval=5m'
+            $script:Calls[1] | Should -Match 'includePrePost=true'
+            $chart.Interval | Should -Be '5m'
+        }
+    }
+
+    It 'does not overwrite an explicit Start/End window with 28 days on empty response' {
+        $empty = [pscustomobject]@{
+            chart = [pscustomobject]@{
+                result = @(
+                    [pscustomobject]@{
+                        meta       = [pscustomobject]@{ currency = 'USD'; symbol = 'AMD'; exchangeName = 'NMS'; chartPreviousClose = 100 }
+                        timestamp  = @()
+                        indicators = [pscustomobject]@{ quote = @([pscustomobject]@{ close = @(); high = @(); low = @() }) }
+                    }
+                )
+                error  = $null
+            }
+        }
+        $start = [datetime]::new(2026, 6, 13, 0, 0, 0, [DateTimeKind]::Utc)
+        $end = [datetime]::new(2026, 6, 13, 23, 59, 59, [DateTimeKind]::Utc)
+        InModuleScope PSStonks -Parameters @{ Empty = $empty; Start = $start; End = $end } {
+            param($Empty, $Start, $End)
+            $script:Calls = [System.Collections.Generic.List[string]]::new()
+            Mock Invoke-RestMethod {
+                $script:Calls.Add([string]$Uri)
+                $Empty
+            }
+            { Get-YahooChart -Symbol 'AMD' -Interval '15m' -Start $Start -End $End -Extra $false } |
+                Should -Throw -ExpectedMessage '*No bars were found*'
+            @($script:Calls).Count | Should -Be 2
+            $script:Calls[0] | Should -Match 'interval=15m'
+            $script:Calls[1] | Should -Match 'interval=5m'
         }
     }
 
@@ -366,17 +434,74 @@ Describe 'Format-StonkChart' {
         InModuleScope PSStonks -Parameters @{ Chart = $script:Rising; Zone = $script:Zone } {
             param($Chart, $Zone)
             $ascii = Format-StonkChart -Chart $Chart -Width 40 -Height 6 -Theme (Get-StonkTheme -Name 'ascii') -TimeZone $Zone
-            $asciiPlain = $ascii -replace "`e\[[0-9;]*m", ''
-            $asciiPlain | Should -Match '\*'
-            $asciiPlain | Should -Match '\.'
-            $asciiPlain | Should -Match '[+|]'
-            $asciiPlain | Should -Not -Match '┌'
-            $asciiPlain | Should -Not -Match '░'
-            $ascii | Should -Match '\[90m'
+            $ascii | Should -Not -Match "`e\["
+            $ascii | Should -Not -Match '[┏━┓┃┣┫│┗┛┌┐└┘─░●·]'
+            $ascii | Should -Match '\+[-]+\+'
+            $ascii | Should -Match '\*'
+            $ascii | Should -Match '\.'
+            $ascii | Should -Match '[+|]'
             $braille = Format-StonkChart -Chart $Chart -Width 40 -Height 6 -Theme (Get-StonkTheme -Name 'BRAILLE') -TimeZone $Zone
             $braille | Should -Match '[\u2800-\u28FF]'
             $braille | Should -Not -Match '░'
             { Get-StonkTheme -Name 'candle' } | Should -Throw -ExpectedMessage '*Unknown theme*'
+        }
+    }
+
+    It 'renders narrow charts with long tickers without throwing ArgumentOutOfRangeException' {
+        $longTicker = $script:Rising.PSObject.Copy()
+        $longTicker.Ticker = 'AAPL260116C00200000'
+        InModuleScope PSStonks -Parameters @{ Chart = $longTicker; Zone = $script:Zone } {
+            param($Chart, $Zone)
+            $theme = Get-StonkTheme -Name 'line'
+            { Format-StonkChart -Chart $Chart -Width 10 -Height 4 -Theme $theme -TimeZone $Zone } | Should -Not -Throw
+            $rendered = Format-StonkChart -Chart $Chart -Width 10 -Height 4 -Theme $theme -TimeZone $Zone
+            $plain = $rendered -replace "`e\[[0-9;]*m", ''
+            $lines = @($plain -split "`n" | Where-Object { $_ -ne '' })
+            @($lines | ForEach-Object { $_.Length } | Select-Object -Unique).Count | Should -Be 1
+        }
+    }
+
+    It 'suppresses ANSI escapes when NO_COLOR or PSStyle PlainText is set' {
+        $prevNoColor = $env:NO_COLOR
+        $prevRendering = $PSStyle.OutputRendering
+        try {
+            $env:NO_COLOR = '1'
+            InModuleScope PSStonks -Parameters @{ Chart = $script:Rising; Zone = $script:Zone } {
+                param($Chart, $Zone)
+                $text = Format-StonkChart -Chart $Chart -Width 30 -Height 4 -Theme (Get-StonkTheme -Name 'line') -TimeZone $Zone
+                $text | Should -Not -Match "`e\["
+            }
+
+            Remove-Item Env:NO_COLOR -ErrorAction SilentlyContinue
+            $PSStyle.OutputRendering = 'PlainText'
+            InModuleScope PSStonks -Parameters @{ Chart = $script:Rising; Zone = $script:Zone } {
+                param($Chart, $Zone)
+                $text = Format-StonkChart -Chart $Chart -Width 30 -Height 4 -Theme (Get-StonkTheme -Name 'line') -TimeZone $Zone
+                $text | Should -Not -Match "`e\["
+            }
+        }
+        finally {
+            $PSStyle.OutputRendering = $prevRendering
+            if ($null -eq $prevNoColor) {
+                Remove-Item Env:NO_COLOR -ErrorAction SilentlyContinue
+            }
+            else {
+                $env:NO_COLOR = $prevNoColor
+            }
+        }
+    }
+
+    It 'emits ANSI color codes only on transitions rather than every cell' {
+        InModuleScope PSStonks -Parameters @{ Chart = $script:Rising; Zone = $script:Zone } {
+            param($Chart, $Zone)
+            $text = Format-StonkChart -Chart $Chart -Width 60 -Height 6 -Theme (Get-StonkTheme -Name 'line') -TimeZone $Zone
+            $plotLines = @($text -split "`n" | Where-Object { $_ -match '│' })
+            $maxEscapes = 0
+            foreach ($line in $plotLines) {
+                $count = ([regex]::Matches($line, "`e\[[0-9;]*m")).Count
+                if ($count -gt $maxEscapes) { $maxEscapes = $count }
+            }
+            $maxEscapes | Should -BeLessThan 15
         }
     }
 
@@ -590,12 +715,14 @@ Describe 'config and Get-Stonk' {
                 $forced.Grid | Should -Be '.'
                 $forced.Marker | Should -Be '*'
                 $auto = Get-Stonk -Symbol AMD -ConfigPath $Path -Width 30 -Height 6
-                ($auto -replace "`e\[[0-9;]*m", '') | Should -Not -Match '┌'
+                $auto | Should -Not -Match "`e\["
+                $auto | Should -Not -Match '[┏━┓┃┣┫│┗┛┌]'
+                $auto | Should -Match '\+[-]+\+'
                 $line = Get-Stonk -Symbol AMD -Theme line -ConfigPath $Path -Width 30 -Height 6
-                $linePlain = $line -replace "`e\[[0-9;]*m", ''
-                $linePlain | Should -Match '┌'
-                $linePlain | Should -Match '\*'
-                $linePlain | Should -Not -Match '●'
+                $line | Should -Not -Match "`e\["
+                $line | Should -Match '┌'
+                $line | Should -Match '\*'
+                $line | Should -Not -Match '●'
             }
         }
         finally {
@@ -605,6 +732,74 @@ Describe 'config and Get-Stonk' {
             else {
                 $env:TERM = $previous
             }
+        }
+    }
+
+    It 'rejects path traversal sequences like .. in ticker symbols' {
+        $path = Join-Path $script:ConfigDir 'traversal.json'
+        { Get-Stonk -Symbol '..' -ConfigPath $path } | Should -Throw -ExpectedMessage '*Invalid symbol*'
+        { Get-Stonk -Symbol 'AMD..MSFT' -ConfigPath $path } | Should -Throw -ExpectedMessage '*Invalid symbol*'
+        { Get-Stonk -Save '..' -ConfigPath $path } | Should -Throw -ExpectedMessage '*Invalid symbol*'
+        InModuleScope PSStonks {
+            { Get-YahooChartUri -Symbol '..' -Interval '15m' -Extra $false } | Should -Throw -ExpectedMessage '*Invalid symbol*'
+        }
+    }
+
+    It 'rejects non-object JSON in config.json cleanly' {
+        $arrayPath = Join-Path $script:ConfigDir 'array.json'
+        Set-Content -LiteralPath $arrayPath -Value '["AMD", "MSFT"]' -Encoding utf8
+        $singleObjArrayPath = Join-Path $script:ConfigDir 'single-obj-array.json'
+        Set-Content -LiteralPath $singleObjArrayPath -Value '[{"defaultTheme":"ascii"}]' -Encoding utf8
+        $scalarPath = Join-Path $script:ConfigDir 'scalar.json'
+        Set-Content -LiteralPath $scalarPath -Value '"just a string"' -Encoding utf8
+
+        InModuleScope PSStonks -Parameters @{ ArrayPath = $arrayPath; SingleObjArrayPath = $singleObjArrayPath; ScalarPath = $scalarPath } {
+            param($ArrayPath, $SingleObjArrayPath, $ScalarPath)
+            { Read-StonkConfig -ConfigPath $ArrayPath } | Should -Throw -ExpectedMessage '*expected a JSON object*'
+            { Read-StonkConfig -ConfigPath $SingleObjArrayPath } | Should -Throw -ExpectedMessage '*expected a JSON object*'
+            { Read-StonkConfig -ConfigPath $ScalarPath } | Should -Throw -ExpectedMessage '*expected a JSON object*'
+        }
+    }
+
+    It 'displays saved favourite Name in the chart header' {
+        $path = Join-Path $script:ConfigDir 'fav-name.json'
+        @{
+            defaultTheme     = 'line'
+            favouritesHeight = 4
+            standaloneHeight = 6
+            favourites       = @{ AMD = 'Advanced Micro Devices' }
+        } | ConvertTo-Json | Set-Content -LiteralPath $path -Encoding utf8
+        $payload = New-YahooResponse -Close @(10, 11, 12, 13, 14, 15, 16, 18) -Previous 10
+        InModuleScope PSStonks -Parameters @{ Path = $path; Payload = $payload } {
+            param($Path, $Payload)
+            Mock Invoke-RestMethod { $Payload }
+            $text = Get-Stonk -ConfigPath $Path -Width 72
+            $plain = $text -replace "`e\[[0-9;]*m", ''
+            $plain | Should -Match 'AMD \(Advanced Micro Devices\)'
+        }
+    }
+
+    It 'continues charting remaining symbols in a multi-symbol batch when one ticker fails' {
+        $path = Join-Path $script:ConfigDir 'batch.json'
+        $payload = New-YahooResponse -Close @(10, 11, 12, 13, 14, 15, 16, 18) -Previous 10
+        $errorBody = [pscustomobject]@{
+            chart = [pscustomobject]@{
+                result = $null
+                error  = [pscustomobject]@{ description = 'No data found' }
+            }
+        }
+        InModuleScope PSStonks -Parameters @{ Path = $path; Payload = $payload; ErrorBody = $errorBody } {
+            param($Path, $Payload, $ErrorBody)
+            Mock Invoke-RestMethod {
+                if ($Uri -match '/BADTICKER\?') { return $ErrorBody }
+                return $Payload
+            }
+            $warnings = $null
+            $text = Get-Stonk -Symbol AMD, BADTICKER, MSFT -ConfigPath $Path -Width 30 -Height 4 -WarningVariable warnings -WarningAction SilentlyContinue
+            $plain = $text -replace "`e\[[0-9;]*m", ''
+            $plain | Should -Match 'AMD'
+            $plain | Should -Match 'MSFT'
+            $warnings | Should -Not -BeNullOrEmpty
         }
     }
 }

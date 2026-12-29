@@ -300,9 +300,33 @@ function Format-StonkStamp {
     $local.ToString('h.mmtt', [cultureinfo]::InvariantCulture).ToLowerInvariant()
 }
 
+function Test-StonkColorOutput {
+    param($Theme)
+
+    if ($null -ne $Theme -and $Theme.Style -eq 'ascii') {
+        return $false
+    }
+    if ($env:TERM -eq 'dumb') {
+        return $false
+    }
+    if (-not [string]::IsNullOrEmpty($env:NO_COLOR)) {
+        return $false
+    }
+    $psStyleVar = Get-Variable -Name PSStyle -ErrorAction SilentlyContinue
+    if ($null -ne $psStyleVar -and $null -ne $psStyleVar.Value -and [string]$psStyleVar.Value.OutputRendering -eq 'PlainText') {
+        return $false
+    }
+    return $true
+}
+
 function Get-StonkBorder {
-    param([string]$Left, [string]$Right, [int]$Width)
-    $Left + ('━' * $Width) + $Right
+    param(
+        [string]$Left,
+        [string]$Right,
+        [int]$Width,
+        [string]$Fill = '━'
+    )
+    $Left + ($Fill * $Width) + $Right
 }
 
 function Format-StonkChart {
@@ -363,6 +387,18 @@ function Format-StonkChart {
     if ($Chart.Change -lt 0) {
         $colour = 91
     }
+    $useAsciiBorder = $Theme.Style -eq 'ascii'
+    $useColor = Test-StonkColorOutput -Theme $Theme
+
+    if ($useAsciiBorder) {
+        $topLeft = '+'; $topRight = '+'; $midLeft = '+'; $midRight = '+'
+        $botLeft = '+'; $botRight = '+'; $hFill = '-'; $vSide = '|'; $vAxis = '|'
+    }
+    else {
+        $topLeft = '┏'; $topRight = '┓'; $midLeft = '┣'; $midRight = '┫'
+        $botLeft = '┗'; $botRight = '┛'; $hFill = '━'; $vSide = '┃'; $vAxis = '│'
+    }
+
     $timePoints = [System.Collections.Generic.List[object]]::new()
     $barCount = @($range.Bars).Count
     for ($index = 0; $index -lt $barCount; $index++) {
@@ -375,9 +411,9 @@ function Format-StonkChart {
     $series = [pscustomobject]@{ Points = $timePoints }
 
     $builder = [System.Text.StringBuilder]::new()
-    [void]$builder.Append((Get-StonkBorder -Left '┏' -Right '┓' -Width $inner) + "`n")
-    [void]$builder.Append(('┃' + (Format-StonkHeader -Chart $Chart -Inner $inner -TimeZone $TimeZone -Colour $colour) + '┃') + "`n")
-    [void]$builder.Append((Get-StonkBorder -Left '┣' -Right '┫' -Width $inner) + "`n")
+    [void]$builder.Append((Get-StonkBorder -Left $topLeft -Right $topRight -Width $inner -Fill $hFill) + "`n")
+    [void]$builder.Append(($vSide + (Format-StonkHeader -Chart $Chart -Inner $inner -TimeZone $TimeZone -Colour $colour -UseColor $useColor) + $vSide) + "`n")
+    [void]$builder.Append((Get-StonkBorder -Left $midLeft -Right $midRight -Width $inner -Fill $hFill) + "`n")
 
     for ($row = 0; $row -lt $Height; $row++) {
         $ratio = 1.0
@@ -385,27 +421,36 @@ function Format-StonkChart {
         $price = $range.Min + (($range.Max - $range.Min) * $ratio)
         $label = (Format-StonkNumber $price).PadLeft($priceWidth)
         $plot = [System.Text.StringBuilder]::new()
+        $activeColour = $null
         for ($column = 0; $column -lt $Width; $column++) {
             $plotKind = $drawn.Kind[$row, $column]
             $plotCell = [string]$drawn.Cell[$row, $column]
-            if ($plotKind -eq 'stroke') {
-                [void]$plot.Append("`e[${colour}m$plotCell")
+            if ([string]::IsNullOrEmpty($plotCell)) { $plotCell = ' ' }
+
+            if ($useColor) {
+                $targetColour = $null
+                if ($plotKind -eq 'stroke') {
+                    $targetColour = $colour
+                }
+                elseif ($plotKind -eq 'fill' -or $plotKind -eq 'grid' -or $plotKind -eq 'marker') {
+                    $targetColour = 90
+                }
+                if ($null -ne $targetColour -and $targetColour -ne $activeColour) {
+                    [void]$plot.Append("`e[${targetColour}m")
+                    $activeColour = $targetColour
+                }
             }
-            elseif ($plotKind -eq 'fill' -or $plotKind -eq 'grid' -or $plotKind -eq 'marker') {
-                [void]$plot.Append("`e[90m$plotCell")
-            }
-            else {
-                if ([string]::IsNullOrEmpty($plotCell)) { $plotCell = ' ' }
-                [void]$plot.Append($plotCell)
-            }
+            [void]$plot.Append($plotCell)
         }
-        [void]$plot.Append("`e[0m")
-        [void]$builder.Append(('┃{0}│{1}┃' -f $label, $plot.ToString()) + "`n")
+        if ($useColor -and $null -ne $activeColour) {
+            [void]$plot.Append("`e[0m")
+        }
+        [void]$builder.Append(('{0}{1}{2}{3}{0}' -f $vSide, $label, $vAxis, $plot.ToString()) + "`n")
     }
 
-    [void]$builder.Append((Get-StonkBorder -Left '┣' -Right '┫' -Width $inner) + "`n")
-    [void]$builder.Append(('┃' + (Format-StonkFooter -Series $series -Inner $inner -PriceWidth $priceWidth -TimeZone $TimeZone) + '┃') + "`n")
-    [void]$builder.Append((Get-StonkBorder -Left '┗' -Right '┛' -Width $inner) + "`n")
+    [void]$builder.Append((Get-StonkBorder -Left $midLeft -Right $midRight -Width $inner -Fill $hFill) + "`n")
+    [void]$builder.Append(($vSide + (Format-StonkFooter -Series $series -Inner $inner -PriceWidth $priceWidth -TimeZone $TimeZone) + $vSide) + "`n")
+    [void]$builder.Append((Get-StonkBorder -Left $botLeft -Right $botRight -Width $inner -Fill $hFill) + "`n")
     $builder.ToString()
 }
 
@@ -414,13 +459,23 @@ function Format-StonkHeader {
         $Chart,
         [int]$Inner,
         [TimeZoneInfo]$TimeZone,
-        [int]$Colour
+        [int]$Colour,
+        [bool]$UseColor = $true
     )
 
     $end = @($Chart.Bars)[-1].Timestamp
     $when = (ConvertTo-StonkLocalTime -Timestamp $end -TimeZone $TimeZone).ToString('ddd dd/MM/yyyy HH:mm', [cultureinfo]::InvariantCulture)
-    $ticker = '{0,5}' -f $Chart.Ticker
-    $left = " $ticker | "
+    $displayName = $null
+    if ($Chart.PSObject.Properties['DisplayName']) {
+        $displayName = [string]$Chart.DisplayName
+    }
+    $tickerLabel = if (-not [string]::IsNullOrWhiteSpace($displayName) -and $displayName -ne [string]$Chart.Ticker) {
+        '{0} ({1})' -f $Chart.Ticker, $displayName
+    }
+    else {
+        '{0,5}' -f $Chart.Ticker
+    }
+    $left = " $tickerLabel | "
     $middle = '{0} {1} ({2}% | {3})' -f @(
         (Format-StonkNumber $Chart.Close)
         $Chart.Currency
@@ -440,7 +495,11 @@ function Format-StonkHeader {
         $plain = $plain.Substring(0, $Inner)
     }
 
-    $middleStart = $left.Length
+    if (-not $UseColor) {
+        return $plain
+    }
+
+    $middleStart = [Math]::Max(0, [Math]::Min($left.Length, $Inner))
     $middleEnd = [Math]::Min($Inner, $middleStart + $middle.Length)
     if ($middleEnd -lt $middleStart) {
         $middleEnd = $middleStart

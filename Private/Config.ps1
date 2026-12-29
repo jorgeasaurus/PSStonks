@@ -52,10 +52,14 @@ function Read-StonkConfig {
     }
 
     try {
-        $parsed = $raw | ConvertFrom-Json -AsHashtable
+        $parsed = $raw | ConvertFrom-Json -AsHashtable -NoEnumerate
     }
     catch {
         throw "Could not read config at ${path}: $($_.Exception.Message)"
+    }
+
+    if ($null -eq $parsed -or $parsed -isnot [System.Collections.IDictionary]) {
+        throw "Could not read config at ${path}: expected a JSON object"
     }
 
     $theme = $defaults.defaultTheme
