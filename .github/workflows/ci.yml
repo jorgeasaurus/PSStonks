@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Test (${{ matrix.os }})
@@ -30,7 +33,7 @@ jobs:
           Import-Module PSScriptAnalyzer
           $results = @()
           foreach ($path in @('./PSStonks.psm1', './PSStonks.psd1', './Public', './Private')) {
-            $results += @(Invoke-ScriptAnalyzer -Path $path -Recurse -Severity Warning -ExcludeRule 'PSUseBOMForUnicodeEncodedFile')
+            $results += @(Invoke-ScriptAnalyzer -Path $path -Recurse -Severity Error, Warning -ExcludeRule 'PSUseBOMForUnicodeEncodedFile')
           }
           $results | Format-Table -AutoSize | Out-String | Write-Host
           if ($results) { exit 1 }

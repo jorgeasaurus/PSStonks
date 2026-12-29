@@ -5,6 +5,21 @@ $script:StonkIntervals = @(
     '1h', '1d', '5d', '1wk', '1mo', '3mo'
 )
 
+function Test-StonkSymbol {
+    param([string]$Symbol)
+
+    if ([string]::IsNullOrWhiteSpace($Symbol)) {
+        return $false
+    }
+    if ($Symbol -match '[\s\?\&\/\\\#]') {
+        return $false
+    }
+    if ($Symbol -match '\.\.' -or $Symbol -eq '.') {
+        return $false
+    }
+    return $true
+}
+
 function ConvertTo-StonkUnixTime {
     param([Parameter(Mandatory)][datetime]$Value)
 
@@ -38,6 +53,10 @@ function Resolve-StonkQuery {
         throw "Unknown interval '$Interval'. Use one of: $($script:StonkIntervals -join ', ')"
     }
 
+    if ($Days -lt 0 -or ($PSBoundParameters.ContainsKey('Days') -and $Days -le 0)) {
+        throw "Days must be a positive integer, got '$Days'"
+    }
+
     $resolvedInterval = $normalized
     $start = $null
     $end = $null
@@ -64,7 +83,7 @@ function Resolve-StonkQuery {
     if ($Days -gt 0) {
         $day = $Now.Date.AddDays(-1 * $Days)
         $start = $day
-        $end = Get-Date -Year $day.Year -Month $day.Month -Day $day.Day -Hour 23 -Minute 0 -Second 0 -Millisecond 0
+        $end = Get-Date -Year $day.Year -Month $day.Month -Day $day.Day -Hour 23 -Minute 59 -Second 59 -Millisecond 0
     }
 
     # Pre/post bars only apply to an unbounded intraday query.
@@ -90,6 +109,10 @@ function Get-YahooChartUri {
         [Nullable[datetime]]$End,
         [bool]$Extra
     )
+
+    if (-not (Test-StonkSymbol -Symbol $Symbol)) {
+        throw "Invalid symbol '$Symbol'"
+    }
 
     $pairs = [System.Collections.Generic.List[string]]::new()
     $pairs.Add(('interval={0}' -f [uri]::EscapeDataString($Interval)))
@@ -278,9 +301,10 @@ function ConvertFrom-YahooChart {
         $prev = [double]$previous
     }
     $last = $bars[$bars.Count - 1].Close
-    $changeValue = $last - $prev
+    $changeValue = 0.0
     $change = 0.0
     if ($prev -ne 0) {
+        $changeValue = $last - $prev
         $change = ($changeValue / $prev) * 100
     }
 
@@ -316,8 +340,8 @@ function Get-YahooChart {
     # Intraday 15m history is often empty for thin symbols. stonks retries at 5m, then daily.
     if ($Interval -eq '15m' -and -not (Test-YahooChartError $response) -and (Get-YahooTimestampCount $response) -lt 7) {
         $usedInterval = '5m'
-        $response = Invoke-YahooChartRequest -Symbol $symbol -Interval '5m' -Start $Start -End $End -Extra $false
-        if (-not (Test-YahooChartError $response) -and (Get-YahooTimestampCount $response) -lt 2) {
+        $response = Invoke-YahooChartRequest -Symbol $symbol -Interval '5m' -Start $Start -End $End -Extra $Extra
+        if ($null -eq $Start -and $null -eq $End -and -not (Test-YahooChartError $response) -and (Get-YahooTimestampCount $response) -lt 2) {
             $usedInterval = '1d'
             $Start = (Get-Date).AddDays(-28)
             $End = Get-Date

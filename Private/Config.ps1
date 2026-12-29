@@ -58,6 +58,10 @@ function Read-StonkConfig {
         throw "Could not read config at ${path}: $($_.Exception.Message)"
     }
 
+    if ($null -eq $parsed -or $parsed -isnot [System.Collections.IDictionary]) {
+        throw "Could not read config at ${path}: expected a JSON object"
+    }
+
     $theme = $defaults.defaultTheme
     if ($parsed.ContainsKey('defaultTheme') -and -not [string]::IsNullOrWhiteSpace([string]$parsed['defaultTheme'])) {
         $theme = [string]$parsed['defaultTheme']
